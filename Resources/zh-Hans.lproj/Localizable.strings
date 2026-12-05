@@ -1,0 +1,8 @@
+"Git exited with code %d." = "Git 退出，状态码：%d。";
+"Git returned an invalid repository path." = "Git 返回了无效的仓库路径。";
+"Choose a project directory inside your home folder or a volume." = "请选择用户主目录或卷内的项目目录。";
+"Choose a project directory inside a volume." = "请选择卷内的项目目录。";
+"Unable to read %@." = "无法读取 %@。";
+"Repository is unavailable: %@" = "仓库不可访问：%@";
+"Choose a projects folder inside your home folder or volume." = "请选择用户主目录或卷内的项目父目录。";
+"Could not start file monitoring." = "无法启动文件监听。";

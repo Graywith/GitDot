@@ -1,0 +1,8 @@
+"Git exited with code %d." = "Git exited with code %d.";
+"Git returned an invalid repository path." = "Git returned an invalid repository path.";
+"Choose a project directory inside your home folder or a volume." = "Choose a project directory inside your home folder or a volume.";
+"Choose a project directory inside a volume." = "Choose a project directory inside a volume.";
+"Unable to read %@." = "Unable to read %@.";
+"Repository is unavailable: %@" = "Repository is unavailable: %@";
+"Choose a projects folder inside your home folder or volume." = "Choose a projects folder inside your home folder or volume.";
+"Could not start file monitoring." = "Could not start file monitoring.";

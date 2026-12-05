@@ -1,0 +1,30 @@
+# macOS and Xcode user state
+.DS_Store
+xcuserdata/
+*.xcuserstate
+.swiftpm/
+
+# Local build outputs and release drafts
+.build/
+build/
+DerivedData/
+*.app/
+*.dSYM/
+*.xcarchive/
+*.xcresult/
+*.dmg
+/main
+/.release-prep/
+
+# Local configuration and signing material
+.env
+.env.*
+!.env.example
+*.local.xcconfig
+Local.xcconfig
+*.p12
+*.pfx
+*.pem
+*.key
+*.mobileprovision
+*.provisionprofile
