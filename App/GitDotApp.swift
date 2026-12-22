@@ -84,6 +84,10 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
 
     private static let preferredPanelContentSize = NSSize(width: 640, height: 400)
 
+    func applicationWillTerminate(_ notification: Notification) {
+        SnapshotStore.shared.stop()
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         installMainMenu()
 
@@ -568,13 +572,6 @@ private struct ChecklistTabView: View {
     var body: some View {
         ScrollView {
             PanelSection(checklistTitle) {
-                Button {
-                    checklistMonitor.recheck()
-                } label: {
-                    Label(localized("Recheck", "重新检测"), systemImage: "arrow.clockwise")
-                }
-                .controlSize(.small)
-            } content: {
                 PanelCard {
                     ForEach(Array(checklistMonitor.report.items.enumerated()), id: \.element.id) { index, item in
                         if index > 0 {
@@ -598,18 +595,24 @@ private struct ChecklistTabView: View {
         if report.failedCount > 0 {
             return localized("\(report.failedCount) item(s) need attention", "\(report.failedCount) 项需要注意")
         }
-        if report.hasPendingCheck {
-            let passed = report.items.filter(\.passed).count
-            return localized("\(passed) checks passed, 1 pending", "\(passed) 项已通过，1 项待验证")
+        if report.items.contains(where: { $0.kind == .badgeNotBlocked(.checking) }) {
+            return localized("Checking Finder…", "正在检查 Finder…")
         }
-        return localized("All checks passed", "所有检查项均已通过")
+        if report.items.contains(where: { $0.kind == .badgeNotBlocked(.submitted) }) {
+            return localized("Check in Finder", "到 Finder 看一眼")
+        }
+        if report.hasPendingCheck {
+            return localized("Waiting for a monitored folder in Finder", "等待在 Finder 打开受监控的文件夹")
+        }
+        return localized("Finder connection is working", "Finder 连接正常")
     }
 
     @ViewBuilder
     private func checklistRow(_ item: ChecklistItem) -> some View {
-        let pending = item.kind == .badgeNotBlocked(.pending)
-        let symbol = pending ? "clock" : (item.passed ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
-        let color: Color = pending ? .secondary : (item.passed ? .green : .orange)
+        let pending = item.kind == .badgeNotBlocked(.pending) || item.kind == .badgeNotBlocked(.checking)
+        let submitted = item.kind == .badgeNotBlocked(.submitted)
+        let symbol = submitted ? "eye" : (pending ? "clock" : (item.passed ? "checkmark.circle.fill" : "exclamationmark.triangle.fill"))
+        let color: Color = submitted ? .blue : (pending ? .secondary : (item.passed ? .green : .orange))
         HStack(alignment: .top, spacing: 10) {
             Image(systemName: symbol)
                 .foregroundStyle(color)
@@ -619,16 +622,17 @@ private struct ChecklistTabView: View {
             VStack(alignment: .leading, spacing: 4) {
                 switch item.kind {
                 case .finderExtension(let enabled):
-                    Text(localized("Finder extension enabled", "Finder 扩展已启用"))
+                    Text(enabled ? localized("Finder badge permission · Enabled", "Finder 角标权限 · 已开启")
+                                 : localized("Finder badges are disabled", "Finder 角标未开启"))
                         .font(.body.weight(.medium))
                     if enabled {
-                        Text(localized("GitDot Finder extension is enabled.", "GitDot Finder 扩展已启用。"))
+                        Text(localized("macOS allows GitDot to show badges in Finder.", "macOS 已允许 GitDot 在 Finder 中显示角标。"))
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     } else {
                         Text(localized(
-                            "Enable GitDot Finder in System Settings → General → Login Items & Extensions → Finder.",
-                            "请在「系统设置 → 通用 → 登录项与扩展 → Finder」中启用 GitDot Finder。"
+                            "Enable GitDot Finder to show Git status next to files. In System Settings, go to General → Login Items & Extensions → Finder.",
+                            "开启 GitDot Finder 后，才能在文件旁显示 Git 状态。路径：系统设置 → 通用 → 登录项与扩展 → Finder。"
                         ))
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -687,54 +691,64 @@ private struct ChecklistTabView: View {
                     }
 
                 case .badgeNotBlocked(.pending):
-                    Text(localized("Finder badges pending verification", "Finder 角标待验证"))
+                    Text(localized("Badge display check", "角标显示检查"))
                         .font(.body.weight(.medium))
                     Text(localized(
-                        "Waiting for Finder to request a badge for a monitored file.",
-                        "正在等待 Finder 为受监控的文件请求角标。"
+                        "Open a monitored repository or a configured project folder in Finder. GitDot checks automatically.",
+                        "在 Finder 打开仓库或已添加的项目父目录，GitDot 会自动检查。"
                     ))
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
 
-                case .badgeNotBlocked(.ok):
-                    Text(localized("Finder badge requests received", "已收到 Finder 角标请求"))
+                case .badgeNotBlocked(.checking):
+                    Text(localized("Checking badge display…", "正在检查角标…"))
                         .font(.body.weight(.medium))
 
-                case .badgeNotBlocked(.badgesMayBeBlocked(let conflictingExtensions)):
-                    Text(localized("Finder badges may be blocked", "Finder 角标可能被拦截"))
+                case .badgeNotBlocked(.submitted):
+                    Text(localized("Check in Finder", "到 Finder 看一眼"))
                         .font(.body.weight(.medium))
-                    VStack(alignment: .leading, spacing: 4) {
-                        if !conflictingExtensions.isEmpty {
-                            let names = conflictingExtensions.joined(separator: ", ")
-                            Text(localized(
-                                "Finder opened a monitored folder without requesting file badges. Other enabled extensions may be involved: \(names).",
-                                "Finder 已打开监控目录，但还没有发出文件角标请求。其他已启用的扩展可能有影响（\(names)）。"
-                            ))
+                    Text(localized(
+                        "Look for Git status dots next to file names.",
+                        "看看文件名旁有没有 Git 状态小点。"
+                    ))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                case .badgeNotBlocked(.ok):
+                    Text(localized("Finder connection is working", "Finder 连接正常"))
+                        .font(.body.weight(.medium))
+                    Text(localized(
+                        "Look next to file names in Finder to confirm the badges are visible.",
+                        "请看 Finder 文件名旁有没有 Git 状态小点，GitDot 无法自动确认它是否显示。"
+                    ))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                case .badgeNotBlocked(.badgesMayBeBlocked(let conflictingExtensions)):
+                    Text(localized("Badges may not be visible", "角标可能未显示"))
+                        .font(.body.weight(.medium))
+                    Text(localized(
+                        "If there are no Git status dots next to files, recheck first. If they are still missing, check other Finder extensions.",
+                        "如果文件名旁没有 Git 状态小点，先重新检测；仍然没有，再检查其他 Finder 扩展。"
+                    ))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    if !conflictingExtensions.isEmpty {
+                        let names = conflictingExtensions.joined(separator: ", ")
+                        Text(localized("Other enabled extensions: \(names)", "其他已开启的扩展：\(names)"))
                             .font(.caption)
                             .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                        } else {
-                            Text(localized(
-                                "Finder opened a monitored folder, but no file badge request arrived.",
-                                "Finder 已打开监控目录，但还没有发出文件角标请求。"
-                            ))
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                        }
                     }
                     HStack(spacing: 8) {
+                        Button(localized("Recheck", "重新检测")) { checklistMonitor.recheck() }
+                            .controlSize(.small)
                         Button(localized("Open Extension Settings", "打开扩展设置"), action: openExtensionSettings)
                             .controlSize(.small)
-                        Button(localized("Restart Finder", "重启 Finder")) {
-                            checklistMonitor.restartFinder()
-                        }
-                        .controlSize(.small)
-                        Button(localized("Recheck", "重新检测")) {
-                            checklistMonitor.recheck()
-                        }
-                        .controlSize(.small)
+                        Button(localized("Restart Finder", "重启 Finder")) { checklistMonitor.restartFinder() }
+                            .controlSize(.small)
                     }
                     .padding(.top, 2)
                 }
@@ -1145,8 +1159,8 @@ private struct AboutTabView: View {
     }
 
     private var versionString: String {
-        let short = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1.0"
-        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "1"
+        let short = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1.6"
+        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "7"
         return localized("Version \(short) (\(build))", "版本 \(short) (\(build))")
     }
 

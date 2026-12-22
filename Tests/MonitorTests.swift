@@ -258,6 +258,77 @@ final class MonitorTests: XCTestCase {
 }
 
 final class BadgeConflictTests: XCTestCase {
+    func testNilFinderLaunchDateUsesProcessStart() throws {
+        let date = try XCTUnwrap(BadgeConflictSession.startDate(pid: getpid(), launchDate: nil))
+        XCTAssertLessThanOrEqual(date, Date())
+        XCTAssertEqual(date, BadgeConflictSession.startDate(pid: getpid(), launchDate: nil))
+        XCTAssertNil(BadgeConflictSession.startDate(pid: -1, launchDate: nil))
+    }
+
+    func testLastResultSurvivesClosingAndReopeningWithinFinderSession() {
+        let start = Date(timeIntervalSince1970: 1_000)
+        var session = BadgeConflictSession()
+        var heartbeat = Exchange.Heartbeat(sessionStartedAt: start)
+        func result(_ seconds: TimeInterval) -> (status: BadgeConflictStatus, delay: TimeInterval?) {
+            session.evaluate(heartbeat: heartbeat, finderStartedAt: start, now: start.addingTimeInterval(seconds),
+                             conflictingExtensions: ["Other"])
+        }
+        heartbeat.beginChecking(directory: "/a", at: start)
+        XCTAssertEqual(result(1).status, .checking)
+        XCTAssertTrue(heartbeat.endChecking(directory: "/a"))
+        XCTAssertEqual(result(6).status, .pending) // Closing early must not invent a warning.
+        XCTAssertNil(result(6).delay)
+
+        heartbeat.beginChecking(directory: "/a", at: start.addingTimeInterval(7))
+        XCTAssertTrue(heartbeat.didSubmitBadge(in: "/a", at: start.addingTimeInterval(8)))
+        XCTAssertEqual(result(8).status, .submitted)
+        XCTAssertTrue(heartbeat.endChecking(directory: "/a"))
+        XCTAssertEqual(result(9).status, .submitted)
+        heartbeat.beginChecking(directory: "/b", at: start.addingTimeInterval(10))
+        XCTAssertTrue(heartbeat.didRequestBadge(in: "/b", at: start.addingTimeInterval(11)))
+        XCTAssertEqual(result(11).status, .ok)
+        XCTAssertTrue(heartbeat.endChecking(directory: "/b"))
+        XCTAssertEqual(result(12).status, .ok)
+        heartbeat.beginChecking(directory: "/c", at: start.addingTimeInterval(13))
+        XCTAssertEqual(result(14).status, .ok)
+        XCTAssertEqual(result(14).delay, 4) // Still evaluate the new folder.
+        let warning = BadgeConflictStatus.badgesMayBeBlocked(conflictingExtensions: ["Other"])
+        XCTAssertEqual(result(18).status, warning)
+        XCTAssertTrue(heartbeat.endChecking(directory: "/c"))
+        XCTAssertEqual(result(19).status, warning)
+        heartbeat.beginChecking(directory: "/d", at: start.addingTimeInterval(20))
+        XCTAssertEqual(result(21).status, warning)
+        XCTAssertEqual(result(21).delay, 4)
+        XCTAssertTrue(heartbeat.didRequestBadge(in: "/d", at: start.addingTimeInterval(22)))
+        XCTAssertEqual(result(22).status, .ok)
+    }
+
+    func testClosingDoesNotCarryBadgeResultAcrossProcessOrMonitoringBoundaries() {
+        let start = Date(timeIntervalSince1970: 1_000)
+        var heartbeat = Exchange.Heartbeat(sessionStartedAt: start)
+        heartbeat.beginChecking(directory: "/a", at: start)
+        XCTAssertTrue(heartbeat.didRequestBadge(in: "/a", at: start.addingTimeInterval(1)))
+        var session = BadgeConflictSession()
+        XCTAssertEqual(session.evaluate(heartbeat: heartbeat, finderStartedAt: start).status, .ok)
+        let restart = start.addingTimeInterval(10)
+        var restarted = session
+        XCTAssertEqual(restarted.evaluate(heartbeat: heartbeat, finderStartedAt: restart).status, .pending)
+        XCTAssertEqual(restarted.evaluate(heartbeat: heartbeat, finderStartedAt: restart).status, .pending)
+        heartbeat.beginChecking(directory: "/a", at: restart.addingTimeInterval(1))
+        XCTAssertTrue(heartbeat.didRequestBadge(in: "/a", at: restart.addingTimeInterval(2)))
+        XCTAssertEqual(restarted.evaluate(heartbeat: heartbeat, finderStartedAt: restart).status, .ok)
+
+        XCTAssertTrue(heartbeat.endChecking(directory: "/a"))
+        var newApp = BadgeConflictSession()
+        XCTAssertEqual(newApp.evaluate(heartbeat: heartbeat, finderStartedAt: restart).status, .pending)
+        for (finder, enabled, repos) in [(nil, true, true), (start, false, true), (start, true, false)] as [(Date?, Bool, Bool)] {
+            var invalidated = session
+            XCTAssertEqual(invalidated.evaluate(heartbeat: heartbeat, finderStartedAt: finder,
+                                                extensionEnabled: enabled, hasMonitoredRepositories: repos).status, .pending)
+            XCTAssertEqual(invalidated.evaluate(heartbeat: heartbeat, finderStartedAt: start).status, .pending)
+        }
+    }
+
     func testSnapshotCleanupKeepsActiveRecentAndOtherFiles() throws {
         let manager = FileManager.default
         let directory = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -320,12 +391,60 @@ final class BadgeConflictTests: XCTestCase {
         XCTAssertEqual(report.items.last?.kind, .badgeNotBlocked(.pending))
     }
 
+    func testProjectFolderShowsOnlyImmediateMonitoredRepositories() {
+        let roots: Set<String> = ["/projects/coffee", "/projects/nested/gitdot", "/other/redfruit"]
+        XCTAssertEqual(Exchange.visibleRepositoryFolders(
+            configuredParents: ["/projects", "/empty"], repositoryRoots: roots, showDirectories: true),
+            ["/projects": ["/projects/coffee"]])
+        XCTAssertTrue(Exchange.visibleRepositoryFolders(
+            configuredParents: ["/projects"], repositoryRoots: roots, showDirectories: false).isEmpty)
+        XCTAssertTrue(Exchange.visibleRepositoryFolders(
+            configuredParents: [], repositoryRoots: roots, showDirectories: true).isEmpty)
+    }
+
+    func testSubmittingBadgesAvoidsFalseAlarmWithoutClaimingTheyAreVisible() {
+        let t0 = Date(timeIntervalSince1970: 1_000)
+        var heartbeat = Exchange.Heartbeat(sessionStartedAt: t0)
+        heartbeat.beginChecking(directory: "/repos", at: t0)
+        XCTAssertFalse(heartbeat.didSubmitBadge(in: "/other", at: t0.addingTimeInterval(1)))
+        XCTAssertTrue(heartbeat.didSubmitBadge(in: "/repos", at: t0.addingTimeInterval(1)))
+        XCTAssertEqual(BadgeConflictEvaluator.evaluate(heartbeat: heartbeat, now: t0.addingTimeInterval(9)), .submitted)
+        XCTAssertNil(BadgeConflictEvaluator.nextCheckDelay(heartbeat: heartbeat, now: t0.addingTimeInterval(2)))
+        let report = ChecklistEvaluator.evaluate(ChecklistInput(finderExtensionEnabled: true, gitVersion: "git version",
+            repositoryCount: 1, parentCount: 1, badgeConflict: .submitted))
+        XCTAssertEqual(report.failedCount, 0)
+        XCTAssertTrue(heartbeat.didRequestBadge(in: "/repos", at: t0.addingTimeInterval(10)))
+        XCTAssertEqual(BadgeConflictEvaluator.evaluate(heartbeat: heartbeat, now: t0.addingTimeInterval(11)), .ok)
+        heartbeat.beginChecking(directory: "/another", at: t0.addingTimeInterval(12))
+        XCTAssertEqual(BadgeConflictEvaluator.evaluate(heartbeat: heartbeat, now: t0.addingTimeInterval(13)), .checking)
+    }
+
+    func testNewFinderFolderNeedsItsOwnBadgeRequest() {
+        let t0 = Date(timeIntervalSince1970: 1_000)
+        var heartbeat = Exchange.Heartbeat(sessionStartedAt: t0)
+        heartbeat.beginChecking(directory: "/repos/a", at: t0)
+        XCTAssertFalse(heartbeat.didRequestBadge(in: "/repos/b", at: t0.addingTimeInterval(1)))
+        XCTAssertTrue(heartbeat.didRequestBadge(in: "/repos/a", at: t0.addingTimeInterval(2)))
+        XCTAssertEqual(BadgeConflictEvaluator.evaluate(heartbeat: heartbeat, now: t0.addingTimeInterval(2)), .ok)
+
+        heartbeat.beginChecking(directory: "/repos/b", at: t0.addingTimeInterval(3))
+        XCTAssertFalse(heartbeat.didRequestBadge(in: "/repos/a", at: t0.addingTimeInterval(4)))
+        XCTAssertEqual(BadgeConflictEvaluator.evaluate(heartbeat: heartbeat, now: t0.addingTimeInterval(4)), .checking)
+        XCTAssertEqual(BadgeConflictEvaluator.evaluate(heartbeat: heartbeat, now: t0.addingTimeInterval(8)),
+                       .badgesMayBeBlocked(conflictingExtensions: []))
+        XCTAssertTrue(heartbeat.didRequestBadge(in: "/repos/b", at: t0.addingTimeInterval(9)))
+        XCTAssertEqual(BadgeConflictEvaluator.evaluate(heartbeat: heartbeat, now: t0.addingTimeInterval(9)), .ok)
+        XCTAssertFalse(heartbeat.endChecking(directory: "/repos/a"))
+        XCTAssertTrue(heartbeat.endChecking(directory: "/repos/b"))
+        XCTAssertEqual(BadgeConflictEvaluator.evaluate(heartbeat: heartbeat, now: t0.addingTimeInterval(10)), .pending)
+    }
+
     func testObservedWithinGraceWindowDoesNotWarnYet() {
         let t0 = Date(timeIntervalSince1970: 1_000)
         let hb = Exchange.Heartbeat(sessionStartedAt: t0, firstObservedAt: t0, lastObservedAt: t0)
         let checkAt = t0.addingTimeInterval(2)
 
-        XCTAssertEqual(BadgeConflictEvaluator.evaluate(heartbeat: hb, now: checkAt, graceInterval: 5), .pending)
+        XCTAssertEqual(BadgeConflictEvaluator.evaluate(heartbeat: hb, now: checkAt, graceInterval: 5), .checking)
         let delay = BadgeConflictEvaluator.nextCheckDelay(heartbeat: hb, now: checkAt, graceInterval: 5)
         XCTAssertEqual(delay ?? -1, 3, accuracy: 0.001)
     }

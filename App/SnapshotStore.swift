@@ -10,7 +10,10 @@ final class SnapshotStore {
     private var previous: [String: RepositorySnapshot] = [:]
     private var revisions: [String: UUID] = [:]
     private var observer: NSObjectProtocol?
+    private var projectParents: [String] = []
+    private var parentSubscription: AnyCancellable?
     private var needsStartupCleanup = true
+    private var stopped = false
 
     func observePreferences() {
         observer = NotificationCenter.default.addObserver(forName: .init("GitDotBadgePreferencesChanged"), object: nil, queue: nil) { [weak self] _ in
@@ -19,11 +22,34 @@ final class SnapshotStore {
         }
     }
 
+    func observeProjectParents(_ monitor: Monitor) {
+        parentSubscription = monitor.$parents.combineLatest(monitor.$disabledParents)
+            .map { entries, disabled in entries.filter { !disabled.contains($0) }.sorted() }
+            .removeDuplicates()
+            .sink { [weak self] parents in
+                guard let self else { return }
+                self.queue.async {
+                    self.projectParents = parents
+                    self.write(self.previous)
+                }
+            }
+    }
+
     func publish(_ values: [String: RepositorySnapshot]) {
         queue.async { self.write(values) }
     }
 
+    // Drain queued writes and invalidate the Finder snapshot before the app exits.
+    // No later preference callback or completed scan may republish stale badges.
+    func stop() {
+        queue.sync {
+            self.write([:])
+            self.stopped = true
+        }
+    }
+
     private func write(_ values: [String: RepositorySnapshot]) {
+        guard !stopped else { return }
         let fm = FileManager.default
         let encoder = PropertyListEncoder()
         encoder.outputFormat = .binary
@@ -42,7 +68,8 @@ final class SnapshotStore {
             }
             func setting(_ name: String) -> Bool { UserDefaults.standard.object(forKey: name) as? Bool ?? true }
             let index = Exchange.Index(revisions: next, showClean: setting("showClean"),
-                                       showIgnored: setting("showIgnored"), showDirectories: setting("showDirectories"))
+                                       showIgnored: setting("showIgnored"), showDirectories: setting("showDirectories"),
+                                       projectParents: projectParents)
             try encoder.encode(index).write(to: Exchange.index, options: .atomic)
             let old = Set(revisions.values).subtracting(next.values)
             revisions = next
@@ -67,6 +94,7 @@ final class SnapshotStore {
 
 func startGitDotIPC(monitor: Monitor) {
     SnapshotStore.shared.observePreferences()
+    SnapshotStore.shared.observeProjectParents(monitor)
 }
 
 @MainActor
@@ -77,7 +105,10 @@ final class BadgeConflictMonitor: ObservableObject {
     private let probeQueue = DispatchQueue(label: "GitDot.pluginkit-probe", qos: .utility)
     private var heartbeatWatcher: DispatchSourceFileSystemObject?
     private var lastHeartbeat: Exchange.Heartbeat?
+    private var session = BadgeConflictSession()
+    private var finderSubscription: AnyCancellable?
     private var activeObserver: NSObjectProtocol?
+    private var workspaceObserver: NSObjectProtocol?
     private var repoSubscription: AnyCancellable?
     private var graceWorkItem: DispatchWorkItem?
     private var cachedOtherExtensions: [String] = []
@@ -93,6 +124,9 @@ final class BadgeConflictMonitor: ObservableObject {
         heartbeatWatcher?.cancel()
         if let activeObserver {
             NotificationCenter.default.removeObserver(activeObserver)
+        }
+        if let workspaceObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(workspaceObserver)
         }
     }
 
@@ -111,6 +145,22 @@ final class BadgeConflictMonitor: ObservableObject {
         ) { [weak self] _ in
             Task { @MainActor in self?.refresh(forceExtensionProbe: true) }
         }
+        workspaceObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
+        ) { [weak self] note in
+            let id = (note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.bundleIdentifier
+            guard id == "com.apple.systempreferences" else { return }
+            Task { @MainActor in
+                guard let self, self.status.isWarning else { return }
+                self.refresh(forceExtensionProbe: true)
+            }
+        }
+        let workspace = NSWorkspace.shared.notificationCenter
+        finderSubscription = workspace.publisher(for: NSWorkspace.didTerminateApplicationNotification)
+            .merge(with: workspace.publisher(for: NSWorkspace.didLaunchApplicationNotification))
+            .filter { ($0.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.bundleIdentifier == "com.apple.finder" }
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in self?.refresh() }
         repoSubscription = monitor.$repositories.receive(on: RunLoop.main).sink { [weak self] _ in
             self?.refresh(forceExtensionProbe: false)
         }
@@ -127,31 +177,31 @@ final class BadgeConflictMonitor: ObservableObject {
         let enabled = FIFinderSyncController.isExtensionEnabled
         let hasRepos = !monitor.repositories.isEmpty
 
-        let evaluated = BadgeConflictEvaluator.evaluate(
-            heartbeat: heartbeat,
-            now: now,
-            conflictingExtensions: cachedOtherExtensions,
-            extensionEnabled: enabled,
-            hasMonitoredRepositories: hasRepos
-        )
-        if status != evaluated {
-            status = evaluated
-        }
+        let finder = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.finder")
+            .first { !$0.isTerminated }
+        let startedAt = finder.flatMap { BadgeConflictSession.startDate(pid: $0.processIdentifier, launchDate: $0.launchDate) }
+        let evaluated = session.evaluate(heartbeat: heartbeat, finderStartedAt: startedAt, now: now,
+                                         conflictingExtensions: cachedOtherExtensions,
+                                         extensionEnabled: enabled, hasMonitoredRepositories: hasRepos)
+        if status != evaluated.status { status = evaluated.status }
 
-        if evaluated.isWarning {
+        // A prior verdict can remain visible while a new directory is being checked.
+        if let delay = evaluated.delay {
+            scheduleRefresh(after: delay + 0.15, force: true)
+        } else if evaluated.status.isWarning {
             probeOtherExtensionsIfNeeded(force: forceExtensionProbe)
-        } else if let delay = BadgeConflictEvaluator.nextCheckDelay(
-            heartbeat: heartbeat,
-            now: now,
-            extensionEnabled: enabled,
-            hasMonitoredRepositories: hasRepos
-        ) {
-            let work = DispatchWorkItem { [weak self] in
-                self?.refresh(forceExtensionProbe: true)
+            if NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.apple.systempreferences" {
+                scheduleRefresh(after: 3.2, force: false)
             }
-            graceWorkItem = work
-            DispatchQueue.main.asyncAfter(deadline: .now() + delay + 0.15, execute: work)
         }
+    }
+
+    private func scheduleRefresh(after delay: TimeInterval, force: Bool) {
+        let work = DispatchWorkItem { [weak self] in
+            self?.refresh(forceExtensionProbe: force)
+        }
+        graceWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
     private func probeOtherExtensionsIfNeeded(force: Bool) {

@@ -14,12 +14,14 @@ final class FinderSync: FIFinderSync {
 
     // The reader queue owns revision caching. The main queue publishes the selected snapshots.
     private var cached: [UUID: IndexedSnapshot] = [:]
+    // Finder delivers callbacks on worker threads. Keep the snapshot, visibility
+    // and heartbeat state on the same main queue as apply(), without blocking Finder.
     private var snapshots: [String: IndexedSnapshot] = [:]
     private var settings: Exchange.Index?
+    private var repositoryFoldersByParent: [String: [String]] = [:]
     private var visible: [URL: String] = [:]
     private var observed: [String: URL] = [:]
     private var heartbeat = Exchange.Heartbeat(sessionStartedAt: Date())
-    private var lastHeartbeatWrite: Date = .distantPast
 
     override init() {
         super.init()
@@ -67,13 +69,21 @@ final class FinderSync: FIFinderSync {
     private func apply(_ index: Exchange.Index, _ roots: [String: IndexedSnapshot]) {
         settings = index
         snapshots = roots
-        let directories = Set(roots.keys.map { URL(fileURLWithPath: $0, isDirectory: true) })
-        if controller.directoryURLs != directories {
-            controller.directoryURLs = directories
-            logger.info("Updated directoryURLs count=\(directories.count, privacy: .public)")
-        }
+        repositoryFoldersByParent = Exchange.visibleRepositoryFolders(
+            configuredParents: index.projectParents ?? [], repositoryRoots: Set(roots.keys),
+            showDirectories: index.showDirectories)
+        if let path = heartbeat.observedDirectory,
+           repository(for: path) == nil, repositoryFoldersByParent[path] == nil,
+           heartbeat.endChecking(directory: path) { persistHeartbeat() }
+        // Finder only accepts badge changes while the URL is still monitored.
         for url in Array(visible.keys) { update(url) }
         visible = visible.filter { repository(for: FinderPath.item($0.key)) != nil }
+        let directories = Set(roots.keys).union(repositoryFoldersByParent.keys)
+            .map { URL(fileURLWithPath: $0, isDirectory: true) }
+        if controller.directoryURLs != Set(directories) {
+            controller.directoryURLs = Set(directories)
+            logger.info("Updated directoryURLs count=\(directories.count, privacy: .public)")
+        }
         for url in observed.values { paint(url) }
     }
 
@@ -82,7 +92,13 @@ final class FinderSync: FIFinderSync {
     /// before the repository was added to `directoryURLs`.
     private func paint(_ directory: URL) {
         let path = FinderPath.directory(directory)
-        guard let snapshot = repository(for: path) else { return }
+        guard let snapshot = repository(for: path) else {
+            // The project folder itself has no Git status. Paint its tracked repo icons only.
+            for root in repositoryFoldersByParent[path, default: []] {
+                update(URL(fileURLWithPath: root, isDirectory: true))
+            }
+            return
+        }
         var urls = [directory]
         if let listed = try? FileManager.default.contentsOfDirectory(
             at: directory, includingPropertiesForKeys: nil) {
@@ -117,46 +133,41 @@ final class FinderSync: FIFinderSync {
         guard visible[url] != badge else { return }
         visible[url] = badge
         controller.setBadgeIdentifier(badge, for: url)
+        let parent = (path as NSString).deletingLastPathComponent
+        if !badge.isEmpty, heartbeat.didSubmitBadge(in: parent, at: Date()) { persistHeartbeat() }
         logger.info("Set badge '\(badge, privacy: .public)' for \(path, privacy: .public)")
     }
 
     override func requestBadgeIdentifier(for url: URL) {
-        recordBadgeRequest()
-        // Finder can request an item again after discarding its own badge.
-        visible.removeValue(forKey: url)
-        update(url)
-    }
-
-    override func beginObservingDirectory(at url: URL) {
-        recordObserved()
-        let path = FinderPath.directory(url)
-        observed[path] = url
-        logger.info("Begin observing \(path, privacy: .public)")
-        paint(url)
-    }
-
-    private func recordObserved() {
-        let now = Date()
-        let isFirst = heartbeat.firstObservedAt == nil
-        if isFirst { heartbeat.firstObservedAt = now }
-        heartbeat.lastObservedAt = now
-        if isFirst || now.timeIntervalSince(lastHeartbeatWrite) >= 5 {
-            persistHeartbeat()
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            let item = FinderPath.item(url)
+            let parent = (item as NSString).deletingLastPathComponent
+            let belongsToMonitoredView = repository(for: parent) != nil ||
+                repositoryFoldersByParent[parent, default: []].contains(item)
+            if belongsToMonitoredView, heartbeat.didRequestBadge(in: parent, at: Date()) { persistHeartbeat() }
+            // Finder can request an item again after discarding its own badge.
+            visible.removeValue(forKey: url)
+            update(url)
         }
     }
 
-    private func recordBadgeRequest() {
-        let now = Date()
-        let isFirst = heartbeat.lastBadgeRequestAt == nil
-        heartbeat.lastBadgeRequestAt = now
-        if isFirst || now.timeIntervalSince(lastHeartbeatWrite) >= 30 {
-            persistHeartbeat()
+    override func beginObservingDirectory(at url: URL) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            let path = FinderPath.directory(url)
+            observed[path] = url
+            if repository(for: path) != nil || repositoryFoldersByParent[path] != nil {
+                heartbeat.beginChecking(directory: path, at: Date())
+                persistHeartbeat()
+            }
+            logger.info("Begin observing \(path, privacy: .public)")
+            paint(url)
         }
     }
 
     private func persistHeartbeat() {
         let snapshot = heartbeat
-        lastHeartbeatWrite = Date()
         heartbeatQueue.async { [logger] in
             do {
                 try snapshot.write()
@@ -167,12 +178,16 @@ final class FinderSync: FIFinderSync {
     }
 
     override func endObservingDirectory(at url: URL) {
-        let path = FinderPath.directory(url)
-        observed.removeValue(forKey: path)
-        visible = visible.filter { item, _ in
-            let itemPath = FinderPath.item(item)
-            let parent = (itemPath as NSString).deletingLastPathComponent
-            return parent != path || observed[itemPath] != nil
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            let path = FinderPath.directory(url)
+            observed.removeValue(forKey: path)
+            if heartbeat.endChecking(directory: path) { persistHeartbeat() }
+            visible = visible.filter { item, _ in
+                let itemPath = FinderPath.item(item)
+                let parent = (itemPath as NSString).deletingLastPathComponent
+                return parent != path || self.observed[itemPath] != nil
+            }
         }
     }
 

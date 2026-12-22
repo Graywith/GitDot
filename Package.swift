@@ -8,7 +8,7 @@ let package = Package(
         .target(name: "GitDotCore", path: ".",
                 exclude: ["build", "GitDot.xcodeproj", "Resources", "Finder", "Tests",
                           "App/GitDotApp.swift", "App/SnapshotStore.swift", "App/Info.plist",
-                          "LICENSE", "README.md"],
+                          "LICENSE", "README.md", "README.zh-CN.md"],
                 sources: ["Shared/Engine.swift", "Shared/Exchange.swift", "App/Monitor.swift"]),
         .testTarget(name: "GitDotCoreTests", dependencies: ["GitDotCore"], path: "Tests")
     ],
