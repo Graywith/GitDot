@@ -402,6 +402,26 @@ final class BadgeConflictTests: XCTestCase {
             configuredParents: [], repositoryRoots: roots, showDirectories: true).isEmpty)
     }
 
+    func testSubmittedBadgesStillCheckForConflictsUntilFinderRequests() {
+        let start = Date(timeIntervalSince1970: 1000)
+        var session = BadgeConflictSession()
+        var heartbeat = Exchange.Heartbeat(sessionStartedAt: start)
+        heartbeat.beginChecking(directory: "/repos", at: start)
+        XCTAssertTrue(heartbeat.didSubmitBadge(in: "/repos", at: start))
+        func result(_ seconds: Double, _ names: [String]) -> (status: BadgeConflictStatus, delay: TimeInterval?) {
+            session.evaluate(heartbeat: heartbeat, finderStartedAt: start,
+                             now: start.addingTimeInterval(seconds), conflictingExtensions: names)
+        }
+        XCTAssertEqual(result(1, []).delay, 4)
+        XCTAssertEqual(result(5, []).status, .submitted)
+        XCTAssertNil(result(5, []).delay)
+        XCTAssertEqual(result(5, ["Other"]).status, .badgesMayBeBlocked(conflictingExtensions: ["Other"]))
+        XCTAssertEqual(result(6, []).status, .submitted)
+        XCTAssertTrue(heartbeat.didRequestBadge(in: "/repos", at: start.addingTimeInterval(7)))
+        XCTAssertEqual(result(7, ["Other"]).status, .ok)
+        XCTAssertNil(result(7, ["Other"]).delay)
+    }
+
     func testSubmittingBadgesAvoidsFalseAlarmWithoutClaimingTheyAreVisible() {
         let t0 = Date(timeIntervalSince1970: 1_000)
         var heartbeat = Exchange.Heartbeat(sessionStartedAt: t0)
@@ -409,7 +429,7 @@ final class BadgeConflictTests: XCTestCase {
         XCTAssertFalse(heartbeat.didSubmitBadge(in: "/other", at: t0.addingTimeInterval(1)))
         XCTAssertTrue(heartbeat.didSubmitBadge(in: "/repos", at: t0.addingTimeInterval(1)))
         XCTAssertEqual(BadgeConflictEvaluator.evaluate(heartbeat: heartbeat, now: t0.addingTimeInterval(9)), .submitted)
-        XCTAssertNil(BadgeConflictEvaluator.nextCheckDelay(heartbeat: heartbeat, now: t0.addingTimeInterval(2)))
+        XCTAssertEqual(BadgeConflictEvaluator.nextCheckDelay(heartbeat: heartbeat, now: t0.addingTimeInterval(2)), 3)
         let report = ChecklistEvaluator.evaluate(ChecklistInput(finderExtensionEnabled: true, gitVersion: "git version",
             repositoryCount: 1, parentCount: 1, badgeConflict: .submitted))
         XCTAssertEqual(report.failedCount, 0)

@@ -599,10 +599,10 @@ private struct ChecklistTabView: View {
             return localized("Checking Finder…", "正在检查 Finder…")
         }
         if report.items.contains(where: { $0.kind == .badgeNotBlocked(.submitted) }) {
-            return localized("Check in Finder", "到 Finder 看一眼")
+            return localized("Badges sent to Finder", "已向 Finder 发送角标")
         }
         if report.hasPendingCheck {
-            return localized("Waiting for a monitored folder in Finder", "等待在 Finder 打开受监控的文件夹")
+            return localized("Waiting for folder information from Finder", "等待 Finder 发送目录信息")
         }
         return localized("Finder connection is working", "Finder 连接正常")
     }
@@ -694,8 +694,8 @@ private struct ChecklistTabView: View {
                     Text(localized("Badge display check", "角标显示检查"))
                         .font(.body.weight(.medium))
                     Text(localized(
-                        "Open a monitored repository or a configured project folder in Finder. GitDot checks automatically.",
-                        "在 Finder 打开仓库或已添加的项目父目录，GitDot 会自动检查。"
+                        "Finder has not yet reported a monitored folder. GitDot will check automatically when it does.",
+                        "尚未收到 Finder 的受监控目录通知，收到后会自动检查。"
                     ))
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -706,11 +706,11 @@ private struct ChecklistTabView: View {
                         .font(.body.weight(.medium))
 
                 case .badgeNotBlocked(.submitted):
-                    Text(localized("Check in Finder", "到 Finder 看一眼"))
+                    Text(localized("Badges sent to Finder", "已向 Finder 发送角标"))
                         .font(.body.weight(.medium))
                     Text(localized(
-                        "Look for Git status dots next to file names.",
-                        "看看文件名旁有没有 Git 状态小点。"
+                        "The folder is open. Finder has not requested badges yet.",
+                        "已检测到目录打开，暂未收到 Finder 的角标请求。"
                     ))
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -719,8 +719,8 @@ private struct ChecklistTabView: View {
                     Text(localized("Finder connection is working", "Finder 连接正常"))
                         .font(.body.weight(.medium))
                     Text(localized(
-                        "Look next to file names in Finder to confirm the badges are visible.",
-                        "请看 Finder 文件名旁有没有 Git 状态小点，GitDot 无法自动确认它是否显示。"
+                        "GitDot received a badge request from Finder.",
+                        "已收到 Finder 的角标请求。"
                     ))
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -730,8 +730,8 @@ private struct ChecklistTabView: View {
                     Text(localized("Badges may not be visible", "角标可能未显示"))
                         .font(.body.weight(.medium))
                     Text(localized(
-                        "If there are no Git status dots next to files, recheck first. If they are still missing, check other Finder extensions.",
-                        "如果文件名旁没有 Git 状态小点，先重新检测；仍然没有，再检查其他 Finder 扩展。"
+                        "No badge request received from Finder. If badges are missing, check for conflicts with other Finder extensions.",
+                        "未收到 Finder 的角标请求。如果看不到角标，请检查其他 Finder 扩展是否冲突。"
                     ))
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -1159,8 +1159,8 @@ private struct AboutTabView: View {
     }
 
     private var versionString: String {
-        let short = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1.6"
-        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "7"
+        let short = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1.9"
+        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "10"
         return localized("Version \(short) (\(build))", "版本 \(short) (\(build))")
     }
 

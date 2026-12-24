@@ -151,7 +151,7 @@ final class BadgeConflictMonitor: ObservableObject {
             let id = (note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.bundleIdentifier
             guard id == "com.apple.systempreferences" else { return }
             Task { @MainActor in
-                guard let self, self.status.isWarning else { return }
+                guard let self, self.status.isWarning || self.status == .submitted else { return }
                 self.refresh(forceExtensionProbe: true)
             }
         }
@@ -188,7 +188,7 @@ final class BadgeConflictMonitor: ObservableObject {
         // A prior verdict can remain visible while a new directory is being checked.
         if let delay = evaluated.delay {
             scheduleRefresh(after: delay + 0.15, force: true)
-        } else if evaluated.status.isWarning {
+        } else if evaluated.status.isWarning || evaluated.status == .submitted {
             probeOtherExtensionsIfNeeded(force: forceExtensionProbe)
             if NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.apple.systempreferences" {
                 scheduleRefresh(after: 3.2, force: false)
@@ -215,13 +215,9 @@ final class BadgeConflictMonitor: ObservableObject {
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.probeInFlight = false
+                guard self.cachedOtherExtensions != names else { return }
                 self.cachedOtherExtensions = names
-                if self.status.isWarning {
-                    let updated = BadgeConflictStatus.badgesMayBeBlocked(conflictingExtensions: names)
-                    if self.status != updated {
-                        self.status = updated
-                    }
-                }
+                self.refresh()
             }
         }
     }

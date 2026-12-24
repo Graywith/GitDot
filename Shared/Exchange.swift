@@ -213,7 +213,10 @@ struct BadgeConflictSession {
         case .pending, .checking:
             return (lastResult == .pending ? result : lastResult,
                     BadgeConflictEvaluator.nextCheckDelay(heartbeat: heartbeat, now: now))
-        case .ok, .submitted, .badgesMayBeBlocked:
+        case .submitted:
+            lastResult = result
+            return (result, BadgeConflictEvaluator.nextCheckDelay(heartbeat: heartbeat, now: now))
+        case .ok, .badgesMayBeBlocked:
             lastResult = result
             return (result, nil)
         }
@@ -234,6 +237,10 @@ enum BadgeConflictEvaluator {
             return .ok
         }
         if let submitted = heartbeat.lastBadgeSubmissionAt, submitted >= heartbeat.sessionStartedAt {
+            if !conflictingExtensions.isEmpty, let observed = heartbeat.firstObservedAt ?? heartbeat.lastObservedAt,
+               now.timeIntervalSince(observed) >= graceInterval {
+                return .badgesMayBeBlocked(conflictingExtensions: conflictingExtensions)
+            }
             return .submitted
         }
         guard let observedSince = heartbeat.firstObservedAt ?? heartbeat.lastObservedAt else { return .pending }
@@ -254,9 +261,6 @@ enum BadgeConflictEvaluator {
             return nil
         }
         if let lastBadge = heartbeat.lastBadgeRequestAt, lastBadge >= heartbeat.sessionStartedAt {
-            return nil
-        }
-        if let submitted = heartbeat.lastBadgeSubmissionAt, submitted >= heartbeat.sessionStartedAt {
             return nil
         }
         let remaining = graceInterval - now.timeIntervalSince(observedSince)
